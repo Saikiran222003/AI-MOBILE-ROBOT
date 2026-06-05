@@ -1,0 +1,624 @@
+import speech_recognition as sr
+import subprocess
+import asyncio
+import edge_tts
+import re
+import time
+import random
+import math
+import google.generativeai as genai
+import lgpio
+import pygame
+from picamera2 import Picamera2
+import cv2
+import threading
+
+# ================= API =================
+genai.configure(api_key="YOUR_API_KEY")
+model = genai.GenerativeModel("gemini-2.5-flash")
+
+# ================= AUDIO =================
+recognizer = sr.Recognizer()
+recognizer.energy_threshold = 300
+recognizer.pause_threshold = 1
+VOICE = "en-IN-NeerjaNeural"
+MIC_DEVICE = "plughw:2,0"
+SPEAKER_DEVICE = "hw:0,0"
+is_speaking = False
+
+# ================= CAMERA =================
+camera_running = False
+
+def open_camera():
+    global camera_running
+    if camera_running:
+        return
+    camera_running = True
+    picam2 = Picamera2()
+    config = picam2.create_preview_configuration(main={"size": (800, 480)})
+    picam2.configure(config)
+    picam2.start()
+    print("Camera Opened")
+    while camera_running:
+        frame_img = picam2.capture_array()
+        cv2.imshow("ALPHA CAMERA", frame_img)
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+    picam2.stop()
+    cv2.destroyAllWindows()
+    camera_running = False
+
+def close_camera():
+    global camera_running
+    camera_running = False
+
+# ================= PYGAME SETUP =================
+pygame.init()
+W, H = 800, 480
+CX, CY = W // 2, H // 2 - 10
+screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN)
+pygame.display.set_caption("ALPHA")
+clock = pygame.time.Clock()
+
+# ================= FACE STATE =================
+current_face = "idle"
+frame      = 0
+blink_val  = 0.0
+blink_timer = 0
+eye_ox, eye_oy   = 0.0, 0.0
+target_ex, target_ey = 0.0, 0.0
+mouth_phase = 0
+running    = True
+
+EXIT_BTN = pygame.Rect(W - 52, 8, 44, 30)
+
+# ================= STATE COLORS =================
+FACE_COLS = {
+    "idle":      {"bg":(5,14,24),  "iris":(0,170,255),  "brow":(26,106,170), "glow":(0,150,255)},
+    "listening": {"bg":(5,14,16),  "iris":(0,255,136),  "brow":(10,136,68),  "glow":(0,220,120)},
+    "thinking":  {"bg":(14,14,5),  "iris":(255,204,0),  "brow":(153,136,0),  "glow":(240,190,0)},
+    "speaking":  {"bg":(5,14,24),  "iris":(0,170,255),  "brow":(26,106,170), "glow":(0,160,255)},
+    "happy":     {"bg":(5,14,16),  "iris":(0,255,136),  "brow":(10,136,68),  "glow":(0,220,100)},
+    "angry":     {"bg":(16,5,5),   "iris":(255,51,0),   "brow":(170,17,0),   "glow":(255,40,0)},
+    "surprised": {"bg":(8,5,16),   "iris":(204,68,255), "brow":(119,34,187), "glow":(180,50,255)},
+}
+
+def gc():
+    return FACE_COLS.get(current_face, FACE_COLS["idle"])
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+# ================= BACKGROUND =================
+def draw_background():
+    c = gc()
+    screen.fill(c["bg"])
+    # scanlines
+    scan = pygame.Surface((W, H), pygame.SRCALPHA)
+    for y in range(0, H, 4):
+        pygame.draw.line(scan, (255, 255, 255, 8), (0, y), (W, y))
+    screen.blit(scan, (0, 0))
+    # corner brackets
+    iris = c["iris"]
+    blen = 28
+    corners = [(18,16,1,1),(W-18,16,-1,1),(18,H-16,1,-1),(W-18,H-16,-1,-1)]
+    for x, y, dx, dy in corners:
+        pygame.draw.line(screen, (*iris, 55), (x, y), (x+dx*blen, y), 2)
+        pygame.draw.line(screen, (*iris, 55), (x, y), (x, y+dy*blen), 2)
+    # status LEDs top center
+    state_lit = {"idle":4,"listening":10,"thinking":7,"speaking":12,
+                 "happy":10,"angry":5,"surprised":8}
+    lit = state_lit.get(current_face, 4)
+    for i in range(14):
+        active = i < lit
+        pulse = (0.35 + 0.55*abs(math.sin(frame*0.1+i*0.4))) if active else 0.1
+        col = tuple(int(v*pulse) for v in iris) if active else (26,37,48)
+        pygame.draw.circle(screen, col, (CX - 65 + i*10, 20), 3)
+
+# ================= DRAW EYE =================
+def draw_eye(cx, cy, open_amt, scale=1.0):
+    c = gc()
+    iris = c["iris"]
+    glow = c["glow"]
+    EW = int(75 * scale)
+    EH = max(int(open_amt * 65 * scale), 2)
+
+    # outer glow ring
+    ga = int((0.14 + 0.07*abs(math.sin(frame*0.05))) * 255)
+    gs = pygame.Surface(((EW+20)*2, (EH+16)*2), pygame.SRCALPHA)
+    pygame.draw.ellipse(gs, (*glow, ga), (0, 0, (EW+20)*2, (EH+16)*2))
+    screen.blit(gs, (cx-(EW+20), cy-(EH+16)))
+
+    # white sclera
+    eye_surf = pygame.Surface((EW*2+4, EH*2+4), pygame.SRCALPHA)
+    pygame.draw.ellipse(eye_surf, (221,238,255,255), (2, 2, EW*2, EH*2))
+    screen.blit(eye_surf, (cx-EW-2, cy-EH-2))
+
+    if open_amt > 0.15:
+        ox = int(eye_ox * 0.55)
+        oy = int(eye_oy * 0.38)
+        ir = int(EW * 0.58)
+
+        # iris — radial gradient via rings
+        iris_surf = pygame.Surface((ir*2+4, ir*2+4), pygame.SRCALPHA)
+        for ring in range(ir, 0, -1):
+            t = ring / ir
+            # center bright, edge dark
+            r = int(255*(1-t*0.5) + glow[0]*t*0.5)
+            g2= int(255*(1-t*0.5) + glow[1]*t*0.5)
+            b = int(255*(1-t*0.5) + glow[2]*t*0.5)
+            r = min(255, int(iris[0]*(1-t) + glow[0]*t*0.3 + 255*(1-t)*0.15))
+            g2= min(255, int(iris[1]*(1-t) + glow[1]*t*0.3 + 255*(1-t)*0.15))
+            b = min(255, int(iris[2]*(1-t) + glow[2]*t*0.3 + 255*(1-t)*0.15))
+            alpha = max(0, min(255, int(240 - t*60)))
+            pygame.draw.circle(iris_surf, (r, g2, b, alpha), (ir+2, ir+2), ring)
+        # iris detail spokes
+        for i in range(16):
+            a = (i/16)*math.pi*2 + frame*0.004
+            x1 = ir+2 + math.cos(a)*ir*0.26
+            y1 = ir+2 + math.sin(a)*ir*0.26
+            x2 = ir+2 + math.cos(a)*ir*0.86
+            y2 = ir+2 + math.sin(a)*ir*0.86
+            pygame.draw.line(iris_surf, (*iris, 60),
+                             (int(x1),int(y1)), (int(x2),int(y2)), 1)
+        # iris ring
+        pygame.draw.circle(iris_surf, (*iris, 100), (ir+2, ir+2), int(ir*0.78), 1)
+        screen.blit(iris_surf, (cx+ox-ir-2, cy+oy-ir-2))
+
+        # pupil
+        pr = int(ir * 0.35)
+        pygame.draw.circle(screen, (0,0,0), (cx+ox, cy+oy), pr)
+        # pupil glow
+        pg = pygame.Surface((pr*2+4, pr*2+4), pygame.SRCALPHA)
+        for ring in range(pr, 0, -1):
+            t = ring / pr
+            alpha = int((1-t)*120)
+            pygame.draw.circle(pg, (*glow, alpha), (pr+2, pr+2), ring)
+        screen.blit(pg, (cx+ox-pr-2, cy+oy-pr-2))
+
+        # scan line animation
+        scan_y = int(((frame*1.8) % (EH*2)) - EH)
+        sl = pygame.Surface((EW*2, 4), pygame.SRCALPHA)
+        sl.fill((*glow, 22))
+        # clip to ellipse area
+        clip_surf = pygame.Surface((EW*2, EH*2), pygame.SRCALPHA)
+        pygame.draw.ellipse(clip_surf, (255,255,255,255), (0,0,EW*2,EH*2))
+        sl_full = pygame.Surface((EW*2, EH*2), pygame.SRCALPHA)
+        sl_full.blit(sl, (0, EH + scan_y - 2))
+        sl_full.blit(clip_surf, (0,0), special_flags=pygame.BLEND_RGBA_MIN)
+        screen.blit(sl_full, (cx-EW, cy-EH))
+
+        # specular highlights
+        hl = pygame.Surface((EW*2, EH*2), pygame.SRCALPHA)
+        # main shine
+        pygame.draw.ellipse(hl, (255,255,255,160),
+            (int(EW*0.1), int(EH*0.08), int(EW*0.44), int(EH*0.28)))
+        # small dot
+        pygame.draw.circle(hl, (255,255,255,110),
+            (int(EW*1.3), int(EH*0.22)), int(EW*0.1))
+        screen.blit(hl, (cx-EW, cy-EH))
+
+    # top lashes
+    if open_amt > 0.3:
+        lash_pts = []
+        for i in range(21):
+            t = i / 20.0
+            angle = math.pi + t * math.pi
+            lx = cx + math.cos(angle)*EW
+            ly = cy + math.sin(angle)*EH
+            lash_pts.append((int(lx), int(ly)))
+        if len(lash_pts) > 1:
+            pygame.draw.lines(screen, (5,10,16), False, lash_pts, 5)
+            pygame.draw.lines(screen, (10,24,40), False, lash_pts, 2)
+        # lash tips
+        for i in range(7):
+            t = i / 6.0
+            angle = math.pi + t * math.pi
+            lx = cx + math.cos(angle)*EW
+            ly = cy + math.sin(angle)*EH
+            tx = lx + math.cos(angle - math.pi*0.07)*11
+            ty = ly + math.sin(angle - math.pi*0.07)*13
+            pygame.draw.line(screen, (5,10,16), (int(lx),int(ly)), (int(tx),int(ty)), 2)
+        # bottom lash hint
+        bot_pts = []
+        for i in range(11):
+            t = i / 10.0
+            angle = t * math.pi
+            lx = cx - EW + int(t * EW*2)
+            ly = cy + EH + int(math.sin(t*math.pi)*4)
+            bot_pts.append((int(lx), int(ly)))
+        if len(bot_pts) > 1:
+            pygame.draw.lines(screen, (10,24,40), False, bot_pts, 2)
+
+# ================= DRAW BROW =================
+def draw_brow(cx, cy, shape):
+    c = gc()
+    brow = c["brow"]
+    iris = c["iris"]
+    pts = []
+    for i in range(11):
+        t = i / 10.0
+        x = int(cx - 50 + t*100)
+        if shape == "angry_l":
+            y = int(cy + 8 - t*16)
+        elif shape == "angry_r":
+            y = int(cy - 8 + t*16)
+        elif shape == "happy":
+            y = int(cy + 4 - math.sin(t*math.pi)*10)
+        elif shape == "up":
+            y = int(cy - 8 - math.sin(t*math.pi)*10)
+        else:
+            y = int(cy - math.sin(t*math.pi)*5)
+        pts.append((x, y))
+    if len(pts) > 1:
+        # shadow
+        shadow = [(x, y+2) for x,y in pts]
+        pygame.draw.lines(screen, (0,0,0), False, shadow, 9)
+        # brow
+        pygame.draw.lines(screen, brow, False, pts, 7)
+        # highlight edge
+        hl_col = tuple(min(255, v+80) for v in brow)
+        pygame.draw.lines(screen, (*hl_col, 80), False, pts, 2)
+
+# ================= DRAW NOSE =================
+def draw_nose(cx, cy):
+    c = gc()
+    iris = c["iris"]
+    ns = pygame.Surface((40, 55), pygame.SRCALPHA)
+    col = (*iris, 38)
+    pygame.draw.line(ns, col, (12,0),  (10,36), 2)
+    pygame.draw.line(ns, col, (28,0),  (30,36), 2)
+    pygame.draw.line(ns, col, (10,36), (20,46), 2)
+    pygame.draw.line(ns, col, (30,36), (20,46), 2)
+    pygame.draw.ellipse(ns, (*c["bg"], 180), (1, 38, 14, 7))
+    pygame.draw.ellipse(ns, col,            (1, 38, 14, 7), 1)
+    pygame.draw.ellipse(ns, (*c["bg"], 180), (25, 38, 14, 7))
+    pygame.draw.ellipse(ns, col,            (25, 38, 14, 7), 1)
+    screen.blit(ns, (cx-20, cy-18))
+
+# ================= DRAW MOUTH =================
+def draw_mouth(cx, cy):
+    global mouth_phase
+    mouth_phase += 1
+    c = gc()
+    iris = c["iris"]
+    glow = c["glow"]
+
+    # recess panel
+    pygame.draw.rect(screen, (4,6,8), (cx-65, cy-18, 130, 42), border_radius=10)
+    pygame.draw.rect(screen, (*iris, 40), (cx-65, cy-18, 130, 42), 1, border_radius=10)
+
+    if current_face in ("idle", "thinking"):
+        # subtle closed smile
+        pts = [(int(cx-50+t*100), int(cy+10+math.sin(t*math.pi)*16))
+               for t in [i/20.0 for i in range(21)]]
+        if len(pts) > 1:
+            pygame.draw.lines(screen, (0,0,0), False, pts, 6)
+            pygame.draw.lines(screen, iris, False, pts, 4)
+
+    elif current_face == "listening":
+        pygame.draw.line(screen, iris, (cx-50, cy+10), (cx+50, cy+10), 4)
+        # audio bars
+        for i in range(9):
+            h = int(3 + abs(math.sin(frame*0.2+i*0.7))*15)
+            a = int((0.3 + abs(math.sin(frame*0.15+i))*0.7)*255)
+            bar = pygame.Surface((8, h*2), pygame.SRCALPHA)
+            bar.fill((*iris, a))
+            screen.blit(bar, (cx-44+i*11, cy+10-h))
+
+    elif current_face == "speaking":
+        oh = int(14 + abs(math.sin(mouth_phase*0.22))*20)
+        pygame.draw.ellipse(screen, (3,4,6),
+                            (cx-50, cy+6-oh, 100, oh*2))
+        pygame.draw.ellipse(screen, iris,
+                            (cx-50, cy+6-oh, 100, oh*2), 3)
+        # teeth divider
+        pygame.draw.line(screen, (*iris, 60),
+                         (cx-44, cy+6), (cx+44, cy+6), 1)
+        # lip arcs
+        arc_surf = pygame.Surface((104, oh*2+4), pygame.SRCALPHA)
+        pygame.draw.arc(arc_surf, (*iris, 100),
+                        (2, 2, 100, oh*2), 0, math.pi, 2)
+        pygame.draw.arc(arc_surf, (*iris, 100),
+                        (2, 2, 100, oh*2), math.pi, math.pi*2, 2)
+        screen.blit(arc_surf, (cx-52, cy+6-oh-2))
+
+    elif current_face == "happy":
+        pts = [(int(cx-56+t*112), int(cy+math.sin(t*math.pi)*36))
+               for t in [i/20.0 for i in range(21)]]
+        if len(pts) > 1:
+            pygame.draw.lines(screen, (0,0,0), False, pts, 7)
+            pygame.draw.lines(screen, iris, False, pts, 5)
+        # teeth fill
+        teeth = pygame.Surface((116, 38), pygame.SRCALPHA)
+        teeth.fill((*iris, 22))
+        screen.blit(teeth, (cx-58, cy-2))
+        # cheek blush
+        for side in [-1, 1]:
+            bx, by = cx+side*95, cy+20
+            blush = pygame.Surface((56, 40), pygame.SRCALPHA)
+            for r in range(28, 0, -1):
+                a = max(0, int(50*(1-r/28)))
+                pygame.draw.circle(blush, (255,130,140,a), (28,20), r)
+            screen.blit(blush, (bx-28, by-20))
+
+    elif current_face == "angry":
+        pygame.draw.line(screen, (0,0,0), (cx-52,cy+12),(cx+52,cy+12), 7)
+        pygame.draw.line(screen, iris, (cx-52,cy+12),(cx+52,cy+12), 5)
+        for i in range(6):
+            pygame.draw.line(screen, (*iris,140),
+                             (cx-40+i*16, cy+4),(cx-40+i*16, cy+12), 2)
+
+    elif current_face == "surprised":
+        oh = int(12 + abs(math.sin(mouth_phase*0.1))*12)
+        pygame.draw.ellipse(screen, (3,4,6),
+                            (cx-34, cy+6-oh, 68, oh*2+8))
+        pygame.draw.ellipse(screen, iris,
+                            (cx-34, cy+6-oh, 68, oh*2+8), 3)
+
+# ================= EXIT BUTTON =================
+def draw_exit_button():
+    pygame.draw.rect(screen, (40,8,8), EXIT_BTN, border_radius=7)
+    pygame.draw.rect(screen, (150,30,30), EXIT_BTN, 1, border_radius=7)
+    font = pygame.font.SysFont("dejavusans", 18, bold=True)
+    label = font.render("X", True, (255,60,60))
+    screen.blit(label, (EXIT_BTN.x+15, EXIT_BTN.y+6))
+
+def draw_state_label():
+    labels = {"idle":"IDLE","listening":"LISTENING...","thinking":"THINKING...",
+              "speaking":"SPEAKING","happy":"HAPPY","angry":"ANGRY","surprised":"SURPRISED"}
+    font = pygame.font.SysFont("monospace", 11)
+    txt = font.render(labels.get(current_face,""), True, (*gc()["iris"], 90))
+    screen.blit(txt, (W-130, H-22))
+
+# ================= EVENTS =================
+def handle_events():
+    global running
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                running = False
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            if EXIT_BTN.collidepoint(event.pos):
+                running = False
+
+# ================= MAIN FACE UPDATE =================
+def update_face():
+    global frame, blink_val, blink_timer
+    global eye_ox, eye_oy, target_ex, target_ey
+    if not running:
+        return
+    frame += 1
+
+    # eye wander
+    if random.random() < 0.018:
+        target_ex = random.uniform(-12, 12)
+        target_ey = random.uniform(-6, 6)
+    eye_ox = lerp(eye_ox, target_ex, 0.06)
+    eye_oy = lerp(eye_oy, target_ey, 0.06)
+
+    # blink
+    blink_timer += 1
+    no_blink = current_face in ("listening", "surprised")
+    if blink_timer > (9999 if no_blink else 200 + random.randint(0,80)):
+        blink_val = 1.0
+        blink_timer = 0
+    if blink_val > 0:
+        blink_val = max(0.0, blink_val - 0.08)
+
+    draw_background()
+
+    # layout
+    LX, RX   = CX - 148, CX + 148
+    EY        = CY - 22
+    BROW_Y    = EY - 90
+    NOSE_Y    = CY + 28
+    MOUTH_Y   = CY + 102
+
+    # brow shape by state
+    lshape = "normal"
+    rshape = "normal"
+    if current_face == "angry":
+        lshape, rshape = "angry_l", "angry_r"
+    elif current_face == "happy":
+        lshape = rshape = "happy"
+    elif current_face == "surprised":
+        lshape = rshape = "up"
+
+    draw_brow(LX, BROW_Y, lshape)
+    draw_brow(RX, BROW_Y, rshape)
+
+    # eye open & scale per state
+    think_squint = 0.38 if current_face == "thinking" else 0.0
+    open_amt = max(0.0, 1.0 - max(blink_val, think_squint))
+    eye_scale = 1.22 if current_face == "surprised" else \
+                1.08 if current_face == "listening" else 1.0
+
+    draw_eye(LX, EY, open_amt, eye_scale)
+    draw_eye(RX, EY, open_amt, eye_scale)
+
+    draw_nose(CX, NOSE_Y)
+    draw_mouth(CX, MOUTH_Y)
+    draw_exit_button()
+    draw_state_label()
+
+    handle_events()
+    pygame.display.flip()
+    clock.tick(30)
+
+# ================= SPEAK =================
+async def speak_stream(text):
+    global is_speaking, current_face
+    is_speaking = True
+    current_face = "speaking"
+    text = re.sub(r'[^a-zA-Z0-9 .,!?]', '', text)
+    communicate = edge_tts.Communicate(text, VOICE)
+    process = subprocess.Popen(
+        ["mpg123", "-q", "-a", SPEAKER_DEVICE, "-"],
+        stdin=subprocess.PIPE
+    )
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            process.stdin.write(chunk["data"])
+        update_face()
+        if not running:
+            process.stdin.close()
+            return
+    process.stdin.close()
+    process.wait()
+    is_speaking = False
+    current_face = "idle"
+
+def speak(text):
+    print("Robot:", text)
+    asyncio.run(speak_stream(text))
+
+# ================= LISTEN =================
+def listen():
+    global current_face
+    if is_speaking:
+        return None
+    try:
+        current_face = "listening"
+        for _ in range(10):
+            update_face()
+            if not running:
+                return None
+        print("Listening...")
+        subprocess.run([
+            "arecord", "-D", MIC_DEVICE,
+            "-f", "S16_LE", "-r", "16000",
+            "-d", "3", "input.wav"
+        ])
+        with sr.AudioFile("input.wav") as source:
+            audio = recognizer.record(source)
+        try:
+            text = recognizer.recognize_google(audio)
+            print("You:", text)
+            return text.lower()
+        except sr.UnknownValueError:
+            print("Could not understand")
+            return None
+    except Exception as e:
+        print("Mic Error:", e)
+        return None
+
+# ================= AI =================
+def think(q):
+    global current_face
+    current_face = "thinking"
+    for _ in range(5):
+        update_face()
+    try:
+        response = model.generate_content(q)
+        text = response.text
+        tl = text.lower()
+        if any(w in tl for w in ["happy","great","wonderful","love","glad","excited"]):
+            current_face = "happy"
+        elif any(w in tl for w in ["angry","wrong","bad","hate","error","terrible"]):
+            current_face = "angry"
+        elif any(w in tl for w in ["wow","amazing","incredible","surprising","unbelievable"]):
+            current_face = "surprised"
+        else:
+            current_face = "speaking"
+        speak(text)
+        current_face = "idle"
+    except Exception as e:
+        print("AI Error:", e)
+        current_face = "idle"
+
+# ================= GPIO =================
+chip = lgpio.gpiochip_open(0)
+IN1, IN2, IN3, IN4 = 17, 27, 22, 23
+EXIT_PIN = 26
+
+for p in [IN1, IN2, IN3, IN4]:
+    lgpio.gpio_claim_output(chip, p)
+lgpio.gpio_claim_input(chip, EXIT_PIN, lgpio.SET_PULL_UP)
+
+def stop():
+    for p in [IN1, IN2, IN3, IN4]:
+        lgpio.gpio_write(chip, p, 0)
+
+def forward():
+    lgpio.gpio_write(chip, IN1, 0); lgpio.gpio_write(chip, IN2, 1)
+    lgpio.gpio_write(chip, IN3, 0); lgpio.gpio_write(chip, IN4, 1)
+
+def backward():
+    lgpio.gpio_write(chip, IN1, 1); lgpio.gpio_write(chip, IN2, 0)
+    lgpio.gpio_write(chip, IN3, 1); lgpio.gpio_write(chip, IN4, 0)
+
+def left():
+    lgpio.gpio_write(chip, IN1, 1); lgpio.gpio_write(chip, IN2, 0)
+    lgpio.gpio_write(chip, IN3, 0); lgpio.gpio_write(chip, IN4, 1)
+
+def right():
+    lgpio.gpio_write(chip, IN1, 0); lgpio.gpio_write(chip, IN2, 1)
+    lgpio.gpio_write(chip, IN3, 1); lgpio.gpio_write(chip, IN4, 0)
+
+# ================= START =================
+print("=================================")
+print("     ALPHA AI ROBOT STARTED      ")
+print("=================================")
+speak("Alpha robot initialized")
+
+# ================= MAIN LOOP =================
+try:
+    while running:
+        update_face()
+
+        # physical exit button on GPIO 26
+        if lgpio.gpio_read(chip, EXIT_PIN) == 0:
+            running = False
+            break
+
+        print("Waiting For Wake Word...")
+        text = listen()
+
+        if not running or not text:
+            continue
+
+        if "alpha" in text:
+            speak("Yes, I am listening")
+            cmd = listen()
+            if not running or not cmd:
+                continue
+
+            if "open camera" in cmd:
+                speak("Opening camera")
+                threading.Thread(target=open_camera, daemon=True).start()
+
+            elif "close camera" in cmd:
+                speak("Closing camera")
+                close_camera()
+
+            elif "forward" in cmd:
+                forward(); time.sleep(1); stop()
+
+            elif "backward" in cmd:
+                backward(); time.sleep(1); stop()
+
+            elif "left" in cmd:
+                left(); time.sleep(0.7); stop()
+
+            elif "right" in cmd:
+                right(); time.sleep(0.7); stop()
+
+            elif "stop" in cmd:
+                stop()
+
+            else:
+                think(cmd)
+
+except KeyboardInterrupt:
+    print("Stopping Robot")
+
+finally:
+    stop()
+    close_camera()
+    lgpio.gpiochip_close(chip)
+    pygame.quit()
+    cv2.destroyAllWindows()
+    print("Robot Stopped")
